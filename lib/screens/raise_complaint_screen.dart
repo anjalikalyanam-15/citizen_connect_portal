@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:image/image.dart' as img;
 import 'package:geolocator/geolocator.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -15,20 +16,18 @@ class RaiseComplaintScreen extends StatefulWidget {
       _RaiseComplaintScreenState();
 }
 
-class _RaiseComplaintScreenState
-    extends State<RaiseComplaintScreen> {
+class _RaiseComplaintScreenState extends State<RaiseComplaintScreen> {
   String? selectedCategory;
 
   XFile? selectedImage;
 
-  // Address shown to user
   String location = "";
 
-  // GPS coordinates
   double? latitude;
   double? longitude;
 
   bool isGettingLocation = false;
+  bool isSubmitting = false;
 
   final TextEditingController descriptionController =
       TextEditingController();
@@ -77,6 +76,43 @@ class _RaiseComplaintScreenState
   }
 
   // ======================================================
+  // CONVERT IMAGE TO COMPRESSED BASE64
+  // ======================================================
+
+  Future<String?> convertImageToBase64() async {
+    if (selectedImage == null) {
+      return null;
+    }
+
+    try {
+      final bytes = await selectedImage!.readAsBytes();
+
+      final originalImage = img.decodeImage(bytes);
+
+      if (originalImage == null) {
+        return null;
+      }
+
+      // Resize image to reduce Firestore document size
+      final resizedImage = img.copyResize(
+        originalImage,
+        width: 600,
+      );
+
+      // Compress as JPG
+      final compressedBytes = img.encodeJpg(
+        resizedImage,
+        quality: 60,
+      );
+
+      return base64Encode(compressedBytes);
+    } catch (e) {
+      debugPrint("Image conversion error: $e");
+      return null;
+    }
+  }
+
+  // ======================================================
   // REVERSE GEOCODING
   // GPS COORDINATES -> ADDRESS
   // ======================================================
@@ -99,8 +135,7 @@ class _RaiseComplaintScreenState
         url,
         headers: {
           "Accept": "application/json",
-          "User-Agent":
-              "CitizenConnectPortal/1.0",
+          "User-Agent": "CitizenConnectPortal/1.0",
         },
       );
 
@@ -109,8 +144,7 @@ class _RaiseComplaintScreenState
       }
 
       final Map<String, dynamic> result =
-          jsonDecode(response.body)
-              as Map<String, dynamic>;
+          jsonDecode(response.body) as Map<String, dynamic>;
 
       final String? displayName =
           result["display_name"]?.toString();
@@ -120,19 +154,16 @@ class _RaiseComplaintScreenState
         return displayName.trim();
       }
 
-      final dynamic addressData =
-          result["address"];
+      final dynamic addressData = result["address"];
 
       if (addressData is Map) {
         final List<String> parts = [];
 
         void addPart(dynamic value) {
           if (value != null) {
-            final String text =
-                value.toString().trim();
+            final String text = value.toString().trim();
 
-            if (text.isNotEmpty &&
-                !parts.contains(text)) {
+            if (text.isNotEmpty && !parts.contains(text)) {
               parts.add(text);
             }
           }
@@ -172,10 +203,6 @@ class _RaiseComplaintScreenState
     });
 
     try {
-      // --------------------------------------------------
-      // Check GPS service
-      // --------------------------------------------------
-
       final bool serviceEnabled =
           await Geolocator.isLocationServiceEnabled();
 
@@ -183,42 +210,32 @@ class _RaiseComplaintScreenState
         if (!mounted) return;
 
         setState(() {
-          location =
-              "Please enable Location/GPS service";
+          location = "Please enable Location/GPS service";
           isGettingLocation = false;
         });
 
         return;
       }
-
-      // --------------------------------------------------
-      // Check permission
-      // --------------------------------------------------
 
       LocationPermission permission =
           await Geolocator.checkPermission();
 
-      if (permission ==
-          LocationPermission.denied) {
-        permission =
-            await Geolocator.requestPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
       }
 
-      if (permission ==
-          LocationPermission.denied) {
+      if (permission == LocationPermission.denied) {
         if (!mounted) return;
 
         setState(() {
-          location =
-              "Location permission denied";
+          location = "Location permission denied";
           isGettingLocation = false;
         });
 
         return;
       }
 
-      if (permission ==
-          LocationPermission.deniedForever) {
+      if (permission == LocationPermission.deniedForever) {
         if (!mounted) return;
 
         setState(() {
@@ -231,24 +248,15 @@ class _RaiseComplaintScreenState
         return;
       }
 
-      // --------------------------------------------------
-      // Get GPS coordinates
-      // --------------------------------------------------
-
       final Position position =
           await Geolocator.getCurrentPosition(
-        locationSettings:
-            const LocationSettings(
+        locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
         ),
       );
 
       latitude = position.latitude;
       longitude = position.longitude;
-
-      // --------------------------------------------------
-      // Convert GPS -> Address
-      // --------------------------------------------------
 
       final String address =
           await getAddressFromCoordinates(
@@ -268,14 +276,14 @@ class _RaiseComplaintScreenState
           content: Text(
             "Current location added successfully",
           ),
+          backgroundColor: Colors.green,
         ),
       );
     } catch (e) {
       if (!mounted) return;
 
       setState(() {
-        location =
-            "Unable to get location";
+        location = "Unable to get location";
         isGettingLocation = false;
       });
 
@@ -294,6 +302,8 @@ class _RaiseComplaintScreenState
   // ======================================================
 
   Future<void> submitComplaint() async {
+    if (isSubmitting) return;
+
     final User? user =
         FirebaseAuth.instance.currentUser;
 
@@ -333,9 +343,7 @@ class _RaiseComplaintScreenState
     // Check description
     // --------------------------------------------------
 
-    if (descriptionController.text
-        .trim()
-        .isEmpty) {
+    if (descriptionController.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -365,14 +373,24 @@ class _RaiseComplaintScreenState
       return;
     }
 
-    // --------------------------------------------------
-    // Complaint ID
-    // --------------------------------------------------
+    setState(() {
+      isSubmitting = true;
+    });
 
     final String complaintId =
         "CCP${DateTime.now().millisecondsSinceEpoch}";
 
     try {
+      // ------------------------------------------------
+      // Convert selected image to Base64
+      // ------------------------------------------------
+
+      String? photoBase64;
+
+      if (selectedImage != null) {
+        photoBase64 = await convertImageToBase64();
+      }
+
       // ------------------------------------------------
       // Save complaint to Firestore
       // ------------------------------------------------
@@ -391,10 +409,10 @@ class _RaiseComplaintScreenState
         "userEmail": user.email ?? "",
 
         // Category
-        "category":
-            selectedCategory,
+        "category": selectedCategory,
 
         // Description
+        // Telugu / English / mixed text
         "description":
             descriptionController.text.trim(),
 
@@ -403,21 +421,21 @@ class _RaiseComplaintScreenState
 
         // GPS coordinates
         "latitude": latitude,
-
         "longitude": longitude,
 
         // Photo name
-        "photoName":
-            selectedImage != null
-                ? selectedImage!.name
-                : "No Photo",
+        "photoName": selectedImage != null
+            ? selectedImage!.name
+            : "No Photo",
+
+        // Actual compressed image
+        "photoBase64": photoBase64 ?? "",
 
         // Initial status
         "status": "Submitted",
 
         // Created time
-        "createdAt":
-            Timestamp.now(),
+        "createdAt": Timestamp.now(),
       });
 
       if (!mounted) return;
@@ -441,11 +459,16 @@ class _RaiseComplaintScreenState
         location = "";
         latitude = null;
         longitude = null;
+        isSubmitting = false;
       });
 
       descriptionController.clear();
     } catch (e) {
       if (!mounted) return;
+
+      setState(() {
+        isSubmitting = false;
+      });
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -483,8 +506,7 @@ class _RaiseComplaintScreenState
       ),
 
       body: SingleChildScrollView(
-        padding:
-            const EdgeInsets.all(20),
+        padding: const EdgeInsets.all(20),
 
         child: Column(
           children: [
@@ -509,18 +531,13 @@ class _RaiseComplaintScreenState
             DropdownButtonFormField<String>(
               value: selectedCategory,
 
-              decoration:
-                  const InputDecoration(
-                labelText:
-                    "Select Problem Category",
-                border:
-                    OutlineInputBorder(),
+              decoration: const InputDecoration(
+                labelText: "Select Problem Category",
+                border: OutlineInputBorder(),
               ),
 
-              items:
-                  categories.map((item) {
-                return DropdownMenuItem<
-                    String>(
+              items: categories.map((item) {
+                return DropdownMenuItem<String>(
                   value: item,
                   child: Text(item),
                 );
@@ -528,8 +545,7 @@ class _RaiseComplaintScreenState
 
               onChanged: (value) {
                 setState(() {
-                  selectedCategory =
-                      value;
+                  selectedCategory = value;
                 });
               },
             ),
@@ -543,19 +559,14 @@ class _RaiseComplaintScreenState
             // ==================================================
 
             TextField(
-              controller:
-                  descriptionController,
+              controller: descriptionController,
 
               maxLines: 5,
 
-              decoration:
-                  const InputDecoration(
-                labelText:
-                    "Describe Problem",
-                hintText:
-                    "Enter your complaint details",
-                border:
-                    OutlineInputBorder(),
+              decoration: const InputDecoration(
+                labelText: "Describe Problem",
+                hintText: "Enter your complaint details",
+                border: OutlineInputBorder(),
               ),
             ),
 
@@ -570,8 +581,7 @@ class _RaiseComplaintScreenState
             SizedBox(
               width: double.infinity,
 
-              child:
-                  ElevatedButton.icon(
+              child: ElevatedButton.icon(
                 onPressed: pickImage,
 
                 icon: const Icon(
@@ -586,28 +596,19 @@ class _RaiseComplaintScreenState
 
             if (selectedImage != null)
               Container(
-                width:
-                    double.infinity,
+                width: double.infinity,
 
-                margin:
-                    const EdgeInsets.only(
+                margin: const EdgeInsets.only(
                   top: 8,
                 ),
 
-                padding:
-                    const EdgeInsets.all(
-                  10,
-                ),
+                padding: const EdgeInsets.all(10),
 
-                decoration:
-                    BoxDecoration(
-                  color: Colors.grey
-                      .withOpacity(0.1),
+                decoration: BoxDecoration(
+                  color: Colors.grey.withOpacity(0.1),
 
                   borderRadius:
-                      BorderRadius.circular(
-                    8,
-                  ),
+                      BorderRadius.circular(8),
                 ),
 
                 child: Row(
@@ -642,8 +643,7 @@ class _RaiseComplaintScreenState
             SizedBox(
               width: double.infinity,
 
-              child:
-                  ElevatedButton.icon(
+              child: ElevatedButton.icon(
                 onPressed:
                     isGettingLocation
                         ? null
@@ -653,6 +653,7 @@ class _RaiseComplaintScreenState
                     ? const SizedBox(
                         width: 18,
                         height: 18,
+
                         child:
                             CircularProgressIndicator(
                           strokeWidth: 2,
@@ -680,35 +681,24 @@ class _RaiseComplaintScreenState
 
             if (location.isNotEmpty)
               Container(
-                width:
-                    double.infinity,
+                width: double.infinity,
 
-                padding:
-                    const EdgeInsets.all(
-                  14,
-                ),
+                padding: const EdgeInsets.all(14),
 
-                decoration:
-                    BoxDecoration(
-                  color: Colors.red
-                      .withOpacity(0.05),
+                decoration: BoxDecoration(
+                  color: Colors.red.withOpacity(0.05),
 
                   borderRadius:
-                      BorderRadius.circular(
-                    10,
-                  ),
+                      BorderRadius.circular(10),
 
-                  border:
-                      Border.all(
-                    color: Colors.red
-                        .withOpacity(0.3),
+                  border: Border.all(
+                    color: Colors.red.withOpacity(0.3),
                   ),
                 ),
 
                 child: Row(
                   crossAxisAlignment:
-                      CrossAxisAlignment
-                          .start,
+                      CrossAxisAlignment.start,
 
                   children: [
                     const Icon(
@@ -724,17 +714,15 @@ class _RaiseComplaintScreenState
                     Expanded(
                       child: Column(
                         crossAxisAlignment:
-                            CrossAxisAlignment
-                                .start,
+                            CrossAxisAlignment.start,
 
                         children: [
                           const Text(
                             "Current Location",
-                            style:
-                                TextStyle(
+
+                            style: TextStyle(
                               fontWeight:
-                                  FontWeight
-                                      .bold,
+                                  FontWeight.bold,
                               fontSize: 15,
                             ),
                           ),
@@ -745,22 +733,17 @@ class _RaiseComplaintScreenState
 
                           Text(
                             location,
-                            style:
-                                const TextStyle(
+
+                            style: const TextStyle(
                               fontSize: 15,
                             ),
                           ),
 
-                          // Show coordinates
-                          // for reference
-                          if (latitude !=
-                                  null &&
-                              longitude !=
-                                  null)
+                          if (latitude != null &&
+                              longitude != null)
                             Padding(
                               padding:
-                                  const EdgeInsets
-                                      .only(
+                                  const EdgeInsets.only(
                                 top: 6,
                               ),
 
@@ -772,8 +755,7 @@ class _RaiseComplaintScreenState
                                 style:
                                     const TextStyle(
                                   fontSize: 12,
-                                  color:
-                                      Colors.grey,
+                                  color: Colors.grey,
                                 ),
                               ),
                             ),
@@ -793,27 +775,35 @@ class _RaiseComplaintScreenState
             // ==================================================
 
             SizedBox(
-              width:
-                  double.infinity,
-
+              width: double.infinity,
               height: 50,
 
-              child:
-                  ElevatedButton(
+              child: ElevatedButton(
                 onPressed:
-                    submitComplaint,
+                    isSubmitting
+                        ? null
+                        : submitComplaint,
 
-                child:
-                    const Text(
-                  "Submit Complaint",
+                child: isSubmitting
+                    ? const SizedBox(
+                        width: 24,
+                        height: 24,
 
-                  style:
-                      TextStyle(
-                    fontSize: 18,
-                    fontWeight:
-                        FontWeight.bold,
-                  ),
-                ),
+                        child:
+                            CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Text(
+                        "Submit Complaint",
+
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight:
+                              FontWeight.bold,
+                        ),
+                      ),
               ),
             ),
 
