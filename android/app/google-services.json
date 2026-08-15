@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "185352862967",
+    "project_id": "citizen-connect-portal",
+    "storage_bucket": "citizen-connect-portal.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:185352862967:android:623f834cee583b9bbee7f2",
+        "android_client_info": {
+          "package_name": "com.example.citizen_connect_portal"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBoXhVZoq-9NmBWcowGmeGVDWnBv-tJzf0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
